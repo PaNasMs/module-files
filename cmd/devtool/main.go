@@ -82,7 +82,7 @@ func pack() error {
 	if machine == 0 {
 		return fmt.Errorf("unsupported architecture")
 	}
-	for _, path := range []string{"dist/bin", "dist/bin/server", "dist/ui"} {
+	for _, path := range []string{"dist", "dist/bin", "dist/bin/server", "dist/ui"} {
 		st, err := os.Lstat(path)
 		if err != nil {
 			return err
@@ -95,8 +95,12 @@ func pack() error {
 	if e != nil {
 		return e
 	}
-	if len(b) < 20 || string(b[:6]) != "\x7fELF\x02\x01" || binary.LittleEndian.Uint16(b[18:20]) != machine {
+	if len(b) < 64 || string(b[:7]) != "\x7fELF\x02\x01\x01" || binary.LittleEndian.Uint16(b[18:20]) != machine {
 		return fmt.Errorf("binary architecture mismatch")
+	}
+	kind := binary.LittleEndian.Uint16(b[16:18])
+	if kind != 2 && kind != 3 {
+		return fmt.Errorf("server must be an ELF executable or position-independent executable")
 	}
 	if os.Getenv("GITHUB_REF_TYPE") == "tag" && os.Getenv("GITHUB_REF_NAME") != "v"+version {
 		return fmt.Errorf("tag does not match version")
