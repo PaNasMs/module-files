@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -81,6 +82,15 @@ func pack() error {
 	if machine == 0 {
 		return fmt.Errorf("unsupported architecture")
 	}
+	for _, path := range []string{"dist/bin", "dist/bin/server", "dist/ui"} {
+		st, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink in payload: %s", path)
+		}
+	}
 	b, e := os.ReadFile("dist/bin/server")
 	if e != nil {
 		return e
@@ -91,25 +101,40 @@ func pack() error {
 	if os.Getenv("GITHUB_REF_TYPE") == "tag" && os.Getenv("GITHUB_REF_NAME") != "v"+version {
 		return fmt.Errorf("tag does not match version")
 	}
-	payload := map[string][]byte{}
-	for _, folder := range []string{"bin", "ui"} {
-		e = filepath.WalkDir("dist/"+folder, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() {
-				return nil
-			}
-			if d.Type()&os.ModeSymlink != 0 {
-				return fmt.Errorf("symlink in payload")
-			}
-			b, err := os.ReadFile(path)
-			payload[strings.TrimPrefix(filepath.ToSlash(path), "dist/")] = b
+	payload := map[string][]byte{"bin/server": b}
+	pythonShebang := regexp.MustCompile(`^#![^\r\n]*\bpython(?:[23](?:\.\d+)*)?\b`)
+	e = filepath.WalkDir("dist/ui", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
 			return err
-		})
-		if e != nil {
-			return e
 		}
+		if d.Name() == "__pycache__" {
+			return fmt.Errorf("unexpected Python cache: %s", path)
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink in payload")
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".py", ".pyc", ".pyo":
+			return fmt.Errorf("unexpected Python file: %s", path)
+		}
+		if pythonShebang.Match(b) {
+			return fmt.Errorf("unexpected Python executable: %s", path)
+		}
+		payload[strings.TrimPrefix(filepath.ToSlash(path), "dist/")] = b
+		return nil
+	})
+	if e != nil {
+		return e
+	}
+	if _, ok := payload["ui/index.js"]; !ok {
+		return fmt.Errorf("build the module UI first")
 	}
 	for _, name := range []string{"LICENSE", "NOTICE"} {
 		b, e := os.ReadFile(name)
