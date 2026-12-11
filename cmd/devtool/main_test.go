@@ -43,6 +43,9 @@ func TestPackageExcludesOldRuntime(t *testing.T) {
 		t.Fatal(archive.File)
 	}
 	for _, entry := range archive.File {
+		if entry.Name == "bin/server" && entry.Mode().Perm() != 0755 {
+			t.Fatal(entry.Mode())
+		}
 		if !expected[entry.Name] {
 			t.Fatal(entry.Name)
 		}
@@ -70,5 +73,32 @@ func TestPackageExcludesOldRuntime(t *testing.T) {
 	}
 	if err := pack(); err == nil {
 		t.Fatal("packaged legacy executable")
+	}
+
+	if err := os.Remove("dist/ui/old-tool"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename("dist", "other-build"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other-build", "dist"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pack(); err == nil {
+		t.Fatal("accepted linked output directory")
+	}
+	if err := os.Remove("dist"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename("other-build", "dist"); err != nil {
+		t.Fatal(err)
+	}
+	// ET_REL is a linker's input and cannot be launched as a service.
+	binary[16], binary[17] = 1, 0
+	if err := os.WriteFile("dist/bin/server", binary, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := pack(); err == nil {
+		t.Fatal("accepted relocatable object")
 	}
 }
