@@ -1,10 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import * as Dialog from "@radix-ui/react-dialog";
 import { mdiSourceBranch, mdiRefresh } from "@mdi/js";
 import { managed, type Job } from "@panasms/operations";
 import { newID } from "@panasms/layout";
-import { waitForJob } from "@panasms/completion";
 import {
   Button,
   Icon,
@@ -64,6 +63,19 @@ export function GitPanel({
     [busy, setBusy] = useState(false),
     [failure, setFailure] = useState("");
   const q = useQueryClient();
+  const [submitted, setSubmitted] = useState<{ id: string; root: string } | null>(null);
+  const jobs = useQuery({
+    queryKey: ["jobs"],
+    queryFn: () => managed<Job[]>("jobs"),
+    enabled: !!submitted,
+    refetchInterval: submitted ? 2000 : false,
+  });
+  const result = submitted && jobs.data?.find(job => job.id === submitted.id);
+  useEffect(() => {
+    if (!submitted || !result || ["queued", "running"].includes(result.status)) return;
+    setSubmitted(null);
+    if (result.status === "succeeded") onSwitched(submitted.root);
+  }, [submitted, result, onSwitched]);
   if (error)
     return (
       <Notice error>
@@ -99,13 +111,9 @@ export function GitPanel({
         fingerprint: plan.fingerprint,
         confirmation: plan.confirmation,
       });
-      await waitForJob(async () =>
-        (await managed<Job[]>("jobs")).find((j) => j.id === job.id),
-      );
-      await q.invalidateQueries({ queryKey: ["files"] });
-      await q.invalidateQueries({ queryKey: ["files-git"] });
+      setSubmitted({ id: job.id, root: state.root });
       setOpen(false);
-      onSwitched(state.root);
+      void q.invalidateQueries({ queryKey: ["jobs"] });
     } catch (e) {
       setFailure((e as Error).message);
     } finally {
@@ -121,6 +129,7 @@ export function GitPanel({
           {tr(state.dirty ? "git.dirty" : "git.clean")}
         </span>
         <Button
+          disabled={!!submitted}
           aria-label={tr("git.switch")}
           title={tr("git.switch")}
           onClick={() => {

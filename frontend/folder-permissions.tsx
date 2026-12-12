@@ -1,12 +1,11 @@
 import { DialogContent, WaitingSurface } from "@panasms/ui";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import * as Dialog from "@radix-ui/react-dialog";
 import { mdiFolderKeyOutline, mdiClose } from "@mdi/js";
 import { request, type Identity } from "@panasms/client";
-import { managed, type Job } from "@panasms/operations";
+import { managed } from "@panasms/operations";
 import { newID } from "@panasms/layout";
-import { waitForJob } from "@panasms/completion";
 import { Button, Icon, Notice } from "@panasms/ui";
 import { tr } from "./i18n";
 import "./folder-permissions.css";
@@ -71,7 +70,7 @@ export function FolderPermissions({
   const [mask, setMask] = useState(0);
   const [owner, setOwner] = useState("");
   const [group, setGroup] = useState("");
-  const [mode, setMode] = useState(0);
+  const [editedBits, setEditedBits] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const data = useQuery({
@@ -86,17 +85,16 @@ export function FolderPermissions({
     retry: false,
     refetchOnWindowFocus: false,
   });
-  const initialized = useRef("");
+  const selection = JSON.stringify(paths);
   useEffect(() => {
-    if (!open) initialized.current = "";
-    if (data.data && initialized.current !== JSON.stringify(paths)) {
-      initialized.current = JSON.stringify(paths);
-      setOwner("");
-      setGroup("");
-      setMask(0);
-      setMode(parseInt(data.data.items[0].mode, 8));
-    }
-  }, [data.data, open, JSON.stringify(paths)]);
+    setOwner("");
+    setGroup("");
+    setMask(0);
+    setEditedBits(0);
+    setError("");
+  }, [open, selection]);
+  const currentMode = parseInt(data.data?.items[0]?.mode ?? "0", 8);
+  const mode = (currentMode & ~mask) | (editedBits & mask);
   const dirty =
     !!owner ||
     !!group ||
@@ -123,22 +121,15 @@ export function FolderPermissions({
         "plan",
         { action, params },
       );
-      const job = await managed<{ id: string }>("run", {
+      await managed<{ id: string }>("run", {
         id: newID(),
         action,
         params,
         fingerprint: plan.fingerprint,
         confirmation: plan.confirmation,
       });
-      await waitForJob(async () =>
-        (await managed<Job[]>("jobs")).find((item) => item.id === job.id),
-      );
-      await Promise.all([
-        q.invalidateQueries({ queryKey: ["files"] }),
-        q.invalidateQueries({ queryKey: ["file-places"] }),
-        q.invalidateQueries({ queryKey: ["folder-permissions", paths] }),
-      ]);
       setOpen(false);
+      void q.invalidateQueries({ queryKey: ["jobs"] });
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -311,7 +302,7 @@ export function FolderPermissions({
                                       checked={!!(mode & flag)}
                                       onChange={(e) => {
                                         setMask((value) => value | flag);
-                                        setMode((value) =>
+                                        setEditedBits((value) =>
                                           e.target.checked
                                             ? value | flag
                                             : value & ~flag,
@@ -345,7 +336,7 @@ export function FolderPermissions({
                           }}
                           onChange={(e) => {
                             setMask((value) => value | 0o2000);
-                            setMode((value) =>
+                            setEditedBits((value) =>
                               e.target.checked
                                 ? value | 0o2000
                                 : value & ~0o2000,
