@@ -4,9 +4,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import * as Dialog from "@radix-ui/react-dialog";
 import { mdiFolderKeyOutline, mdiClose } from "@mdi/js";
 import { request, type Identity } from "@panasms/client";
-import { managed, type Job } from "@panasms/operations";
+import { managed } from "@panasms/operations";
 import { newID } from "@panasms/layout";
-import { waitForJob } from "@panasms/completion";
 import { Button, Icon, Notice } from "@panasms/ui";
 import { tr } from "./i18n";
 import "./folder-permissions.css";
@@ -123,22 +122,15 @@ export function FolderPermissions({
         "plan",
         { action, params },
       );
-      const job = await managed<{ id: string }>("run", {
+      await managed<{ id: string }>("run", {
         id: newID(),
         action,
         params,
         fingerprint: plan.fingerprint,
         confirmation: plan.confirmation,
       });
-      await waitForJob(async () =>
-        (await managed<Job[]>("jobs")).find((item) => item.id === job.id),
-      );
-      await Promise.all([
-        q.invalidateQueries({ queryKey: ["files"] }),
-        q.invalidateQueries({ queryKey: ["file-places"] }),
-        q.invalidateQueries({ queryKey: ["folder-permissions", paths] }),
-      ]);
       setOpen(false);
+      void q.invalidateQueries({ queryKey: ["jobs"] });
     } catch (e) {
       setError((e as Error).message);
     } finally {
