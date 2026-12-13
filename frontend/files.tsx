@@ -306,7 +306,7 @@ export function FilesPage() {
     else navigate("device:" + device.path);
   }
   useLayoutEffect(() => () => addressRequest.current?.abort(), [path, viewerFile, preview, editing]);
-  function navigate(next: string) {
+  function navigate(next: string, origin?: HTMLButtonElement) {
     addressRequest.current?.abort();
     if (path !== next || viewerFile) {
       setFolderParams(current => {
@@ -317,8 +317,7 @@ export function FilesPage() {
       });
     }
     setEditing(false);
-    const origin = document.activeElement;
-    if (placesOpen && origin instanceof HTMLButtonElement && sidebar.current?.contains(origin)) {
+    if (placesOpen && origin && sidebar.current?.contains(origin) && sidebar.current.contains(document.activeElement)) {
       lastPlace.current = origin;
       placesSwitch.current?.focus();
     }
@@ -801,7 +800,7 @@ export function FilesPage() {
           <h3>{tr("places_a6615904")}</h3>
           <button
             className={!path ? "active" : ""}
-            onClick={() => navigate("")}
+            onClick={(event) => navigate("", event.currentTarget)}
           >
             <Icon path={mdiFolderOutline} />
             <span>{tr("all_places_d0a7b29c")}</span>
@@ -830,7 +829,7 @@ export function FilesPage() {
           {pins.length > 0 && <><h3>{tr("pins.title")}</h3><ul className="file-tree">{pins.map(folder => <FolderTree key={folder} folder={folder} label={allPlaces.find(p => p.path === folder)?.name || folder.split("/").filter(Boolean).at(-1) || folder} icon={mdiFolderOutline} current={path} hidden={hidden} navigate={navigate} dropTarget={dropTarget} folderDrop={folderDrop} onUnpin={() => savePins.mutate(folder)} unpinDisabled={savePins.isPending} />)}</ul></>}
           <button
             className={inTrash ? "active" : ""}
-            onClick={() => navigate("trash:")}
+            onClick={(event) => navigate("trash:", event.currentTarget)}
           >
             <Icon path={mdiTrashCanOutline} />
             <span>{tr("trash_d9e801f1")}</span>
@@ -1613,7 +1612,7 @@ type FolderTreeProps = {
   icon?: string;
   current: string;
   hidden: boolean;
-  navigate: (path: string) => void;
+  navigate: (path: string, origin?: HTMLButtonElement) => void;
   dropTarget: string;
   folderDrop: (path: string) => {
     onDragOver: (event: DragEvent) => void;
@@ -1645,7 +1644,7 @@ function FolderTree({
   useEffect(() => {
     if (!dropAllowed) setExpanded(false);
   }, [dropAllowed]);
-  async function activate(expand: boolean) {
+  async function activate(expand: boolean, origin: HTMLButtonElement) {
     if (lock.current) return;
     if (expand && expanded) {
       setExpanded(false);
@@ -1658,7 +1657,7 @@ function FolderTree({
       const destination = prepare ? await prepare() : folder;
       setResolved(destination);
       if (expand) setExpanded(true);
-      else navigate(destination);
+      else navigate(destination, origin);
     } catch (e) {
       setFailure((e as Error).message);
     } finally {
@@ -1696,7 +1695,7 @@ function FolderTree({
           aria-expanded={expanded}
           title={expanded ? tr("collapse_4faa82f5") : tr("expand_fd3ae0ea")}
           aria-disabled={busy || undefined}
-          onClick={() => void activate(true)}
+          onClick={(event) => void activate(true, event.currentTarget)}
         >
           <Icon path={mdiChevronRight} />
         </button>
@@ -1707,7 +1706,7 @@ function FolderTree({
           aria-describedby={destinationReason ? reasonId : undefined}
           aria-disabled={busy || undefined}
           disabled={!!destinationReason || (writableOnly && listing.data?.readOnly)}
-          onClick={() => void activate(false)}
+          onClick={(event) => void activate(false, event.currentTarget)}
         >
           <Icon path={icon} />
           <span>{label}</span>
@@ -1799,9 +1798,9 @@ function DeviceTree({
           className="file-tree-link"
           title={device.path}
           aria-current={props.current === "device:" + device.path ? "page" : undefined}
-          onClick={() => {
+          onClick={(event) => {
             setExpanded(true);
-            props.navigate("device:" + device.path);
+            props.navigate("device:" + device.path, event.currentTarget);
           }}
         >
           <Icon path={icon} />

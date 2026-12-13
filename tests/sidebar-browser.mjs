@@ -53,7 +53,13 @@ async function check(language, theme, width) {
     },
     { language, theme },
   );
-  await page.route("**/api/v1/**", (route) => {
+  let releaseVolume;
+  const volumeReady = new Promise((resolve) => {
+    releaseVolume = resolve;
+  });
+  let allowVolume = false;
+  let mountedJob;
+  await page.route("**/api/v1/**", async (route) => {
     const url = new URL(route.request().url());
     const asset = url.pathname.match(
       /^\/api\/v1\/module-assets\/files\/(index\.(js|css))$/,
@@ -63,6 +69,24 @@ async function check(language, theme, width) {
         path: fileURLToPath(new URL("../dist/ui/" + asset[1], import.meta.url)),
       });
     const key = url.searchParams.get("view") ?? url.pathname.split("/").pop();
+    if (allowVolume && key === "plan") {
+      await volumeReady;
+      return route.fulfill({
+        json: { fingerprint: "test", confirmation: "USB1" },
+      });
+    }
+    if (allowVolume && key === "run") {
+      const { id, action, params } = route.request().postDataJSON();
+      assert.equal(action, "mount.open");
+      assert.equal(params.point, "/usb1");
+      mountedJob = {
+        id,
+        action,
+        status: "succeeded",
+        result: { point: params.point },
+      };
+      return route.fulfill({ json: { id } });
+    }
     const path = url.searchParams.get("target") ?? "";
     const entries = (folders[path] ?? []).map((name) => ({
       name,
@@ -86,7 +110,7 @@ async function check(language, theme, width) {
       notifications: [],
       connections: [],
       grants: [],
-      jobs: [],
+      jobs: mountedJob ? [mountedJob] : [],
       storage: { devices: [], mounts: [], arrays: [] },
       avatar: {},
       wallpaper: {},
@@ -169,6 +193,21 @@ async function check(language, theme, width) {
   await expect(phone ? toggle : beta).toBeFocused();
   await expect.poll(() => opened.length).toBe(2);
   assert.deepEqual(opened, ["/home/test/Alpha", "/home/test/Beta"]);
+  if (phone) {
+    await toggle.press("Enter");
+    await device.press("ArrowRight");
+    allowVolume = true;
+    const first = link("USB1 · ext4");
+    await first.press("Enter");
+    await expect(first).toHaveAttribute("aria-disabled", "true");
+    await press("ArrowDown");
+    await expect(link("USB2 · ext4")).toBeFocused();
+    releaseVolume();
+    await expect(toggle).toBeFocused();
+    await toggle.press("Enter");
+    await expect(first).toBeFocused();
+    await expect(first).toHaveAttribute("aria-current", "page");
+  }
   assert.deepEqual(errors, []);
   await page.close();
   console.log("PASS", language, theme, width);
