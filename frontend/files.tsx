@@ -23,7 +23,7 @@ import {
 import { modules, registerModule } from "@panasms/runtime";
 import { mdiPinOutline, mdiPinOffOutline, mdiUsbFlashDriveOutline, mdiGoogleDrive, mdiDropbox, mdiCloudPlusOutline, mdiMicroSd, mdiFolderOutline, mdiHomeOutline, mdiHarddisk, mdiFolderNetworkOutline, mdiTrashCanOutline, mdiArrowLeft, mdiArrowRight, mdiArrowUp, mdiRefresh, mdiViewGridOutline, mdiFormatListBulleted, mdiFolderPlusOutline, mdiUpload, mdiDownload, mdiEyeOutline, mdiPencilOutline, mdiContentCopy, mdiContentCut, mdiContentPaste, mdiRestore, mdiDeleteOutline, mdiShareVariantOutline, mdiClose, mdiEyeOffOutline, mdiChevronRight, mdiCheckboxMultipleMarkedOutline, mdiChevronDown, mdiFolderMoveOutline } from "@mdi/js";
 import * as Dialog from "@radix-ui/react-dialog";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentType, type DragEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ComponentType, type DragEvent, type KeyboardEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { managed, OperationButton } from "@panasms/operations";
 import { Button, Icon, Notice, bytes } from "@panasms/ui";
@@ -89,6 +89,42 @@ function ViewerSession({ viewer: Viewer, folder, ...props }: Omit<ViewerProps, "
   </div>;
   return <Viewer {...props} saved={saved} />;
 }
+function moveSidebarFocus(event: KeyboardEvent<HTMLElement>) {
+  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const button = event.target;
+  if (!(button instanceof HTMLButtonElement) || !button.matches(".file-tree-link, .file-tree-toggle")) return;
+  const row = button.closest(".file-tree-row");
+  if (!row) return;
+  const toggle = row.querySelector<HTMLButtonElement>(".file-tree-toggle");
+  const expanded = toggle?.getAttribute("aria-expanded") === "true";
+  switch (event.key) {
+    case "ArrowRight":
+      event.preventDefault();
+      if (!expanded) toggle?.click();
+      else row.parentElement?.querySelector<HTMLButtonElement>(
+        ":scope > .file-tree-children > li > .file-tree-row > .file-tree-link:enabled",
+      )?.focus();
+      return;
+    case "ArrowLeft":
+      event.preventDefault();
+      if (expanded) toggle?.click();
+      else row.closest(".file-tree-children")?.parentElement
+        ?.querySelector<HTMLButtonElement>(":scope > .file-tree-row > .file-tree-link:enabled")?.focus();
+      return;
+    case "Home":
+    case "End":
+    case "ArrowUp":
+    case "ArrowDown": {
+      event.preventDefault();
+      const links = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(".file-tree-link:enabled"));
+      const index = links.findIndex(link => row.contains(link));
+      if (event.key === "Home") links[0]?.focus();
+      else if (event.key === "End") links.at(-1)?.focus();
+      else if (index >= 0) links[index + (event.key === "ArrowUp" ? -1 : 1)]?.focus();
+    }
+  }
+}
+
 export function FilesPage() {
   const session = useQuery({
     queryKey: ["session"],
@@ -127,6 +163,16 @@ export function FilesPage() {
   const [dragging, setDragging] = useState(false);
   // On a phone the places tree is folded away until asked for.
   const [placesOpen, setPlaces] = useState(false);
+  const placesSwitch = useRef<HTMLButtonElement>(null);
+  const sidebar = useRef<HTMLElement>(null);
+  const lastPlace = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    if (!placesOpen || document.activeElement !== placesSwitch.current) return;
+    const previous = lastPlace.current;
+    lastPlace.current = null;
+    if (previous?.isConnected && !previous.disabled) previous.focus();
+    else sidebar.current?.querySelector<HTMLButtonElement>('.file-tree-link[aria-current="page"]')?.focus();
+  }, [placesOpen]);
   const [error, setError] = useState("");
   const [sort, setSort] = useQueryValue("sort", "name", [
     "name",
@@ -260,7 +306,7 @@ export function FilesPage() {
     else navigate("device:" + device.path);
   }
   useLayoutEffect(() => () => addressRequest.current?.abort(), [path, viewerFile, preview, editing]);
-  function navigate(next: string) {
+  function navigate(next: string, origin?: HTMLButtonElement) {
     addressRequest.current?.abort();
     if (path !== next || viewerFile) {
       setFolderParams(current => {
@@ -271,6 +317,10 @@ export function FilesPage() {
       });
     }
     setEditing(false);
+    if (placesOpen && origin && sidebar.current?.contains(origin) && sidebar.current.contains(document.activeElement)) {
+      lastPlace.current = origin;
+      placesSwitch.current?.focus();
+    }
     setPlaces(false);
   }
   useEffect(() => {
@@ -708,6 +758,7 @@ export function FilesPage() {
       <button
         type="button"
         className="section-switcher file-places-switch"
+        ref={placesSwitch}
         aria-expanded={placesOpen}
         onClick={() => setPlaces((open) => !open)}
       >
@@ -742,12 +793,14 @@ export function FilesPage() {
       >
         <aside
           className="file-sidebar"
+          ref={sidebar}
+          onKeyDown={moveSidebarFocus}
           aria-label={tr("places_and_devices_2859156d")}
         >
           <h3>{tr("places_a6615904")}</h3>
           <button
             className={!path ? "active" : ""}
-            onClick={() => navigate("")}
+            onClick={(event) => navigate("", event.currentTarget)}
           >
             <Icon path={mdiFolderOutline} />
             <span>{tr("all_places_d0a7b29c")}</span>
@@ -776,7 +829,7 @@ export function FilesPage() {
           {pins.length > 0 && <><h3>{tr("pins.title")}</h3><ul className="file-tree">{pins.map(folder => <FolderTree key={folder} folder={folder} label={allPlaces.find(p => p.path === folder)?.name || folder.split("/").filter(Boolean).at(-1) || folder} icon={mdiFolderOutline} current={path} hidden={hidden} navigate={navigate} dropTarget={dropTarget} folderDrop={folderDrop} onUnpin={() => savePins.mutate(folder)} unpinDisabled={savePins.isPending} />)}</ul></>}
           <button
             className={inTrash ? "active" : ""}
-            onClick={() => navigate("trash:")}
+            onClick={(event) => navigate("trash:", event.currentTarget)}
           >
             <Icon path={mdiTrashCanOutline} />
             <span>{tr("trash_d9e801f1")}</span>
@@ -1559,7 +1612,7 @@ type FolderTreeProps = {
   icon?: string;
   current: string;
   hidden: boolean;
-  navigate: (path: string) => void;
+  navigate: (path: string, origin?: HTMLButtonElement) => void;
   dropTarget: string;
   folderDrop: (path: string) => {
     onDragOver: (event: DragEvent) => void;
@@ -1591,12 +1644,12 @@ function FolderTree({
   useEffect(() => {
     if (!dropAllowed) setExpanded(false);
   }, [dropAllowed]);
-  async function activate(expand: boolean) {
+  async function activate(expand: boolean, origin: HTMLButtonElement) {
+    if (lock.current) return;
     if (expand && expanded) {
       setExpanded(false);
       return;
     }
-    if (lock.current) return;
     lock.current = true;
     setBusy(true);
     setFailure("");
@@ -1604,7 +1657,7 @@ function FolderTree({
       const destination = prepare ? await prepare() : folder;
       setResolved(destination);
       if (expand) setExpanded(true);
-      else navigate(destination);
+      else navigate(destination, origin);
     } catch (e) {
       setFailure((e as Error).message);
     } finally {
@@ -1641,8 +1694,8 @@ function FolderTree({
           aria-label={`${expanded ? tr("collapse_4faa82f5") : tr("expand_fd3ae0ea")} ${label}`}
           aria-expanded={expanded}
           title={expanded ? tr("collapse_4faa82f5") : tr("expand_fd3ae0ea")}
-          disabled={busy}
-          onClick={() => void activate(true)}
+          aria-disabled={busy || undefined}
+          onClick={(event) => void activate(true, event.currentTarget)}
         >
           <Icon path={mdiChevronRight} />
         </button>
@@ -1651,8 +1704,9 @@ function FolderTree({
           title={folder}
           aria-current={current === folder ? "page" : undefined}
           aria-describedby={destinationReason ? reasonId : undefined}
-          disabled={busy || !!destinationReason || (writableOnly && listing.data?.readOnly)}
-          onClick={() => void activate(false)}
+          aria-disabled={busy || undefined}
+          disabled={!!destinationReason || (writableOnly && listing.data?.readOnly)}
+          onClick={(event) => void activate(false, event.currentTarget)}
         >
           <Icon path={icon} />
           <span>{label}</span>
@@ -1743,9 +1797,10 @@ function DeviceTree({
         <button
           className="file-tree-link"
           title={device.path}
-          onClick={() => {
+          aria-current={props.current === "device:" + device.path ? "page" : undefined}
+          onClick={(event) => {
             setExpanded(true);
-            props.navigate("device:" + device.path);
+            props.navigate("device:" + device.path, event.currentTarget);
           }}
         >
           <Icon path={icon} />
