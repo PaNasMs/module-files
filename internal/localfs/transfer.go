@@ -263,13 +263,17 @@ func staging(dst target) (*os.File, target, error) {
 		return f, target{f, "content"}, nil
 	}
 }
+
+var errDestinationChanged = errors.New("destination changed; choose what to do again")
+var errExchangeRolledBack = errors.New("destination changed; replacement rolled back")
+
 func publish(stage, dst target, expected string) (bool, error) {
 	if expected == "" {
 		return false, stage.rename(dst, unix.RENAME_NOREPLACE)
 	}
 	s, err := dst.stat()
 	if err != nil || !regular(s) || revision(s) != expected {
-		return false, errors.New("destination changed; choose what to do again")
+		return false, errDestinationChanged
 	}
 	staged, err := stage.stat()
 	if err != nil {
@@ -285,7 +289,7 @@ func publish(stage, dst target, expected string) (bool, error) {
 	now, err := dst.stat()
 	if err == nil && revision(now) == revision(staged) {
 		if err = stage.rename(dst, unix.RENAME_EXCHANGE); err == nil {
-			return false, errors.New("destination changed; replacement rolled back")
+			return false, errExchangeRolledBack
 		}
 	}
 	return true, errors.New("replacement could not be verified; previous data retained in transfer staging folder")

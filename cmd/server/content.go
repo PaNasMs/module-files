@@ -142,6 +142,16 @@ func contentMain() bool {
 		return true
 	}
 	switch mode {
+	case "range":
+		var length int64
+		length, err = strconv.ParseInt(os.Args[5], 10, 64)
+		if err == nil {
+			var result localfs.UploadResult
+			result, err = localfs.UploadRange(ctx, path, os.Args[6], os.Stdin, length)
+			if err == nil {
+				err = json.NewEncoder(os.Stdout).Encode(result)
+			}
+		}
 	case "thumbnail":
 		var data []byte
 		data, err = localfs.Thumbnail(path)
