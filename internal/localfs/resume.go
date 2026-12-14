@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -70,6 +69,63 @@ func (r uploadRequest) matches(ctx context.Context, file *os.File) (bool, error)
 	return hex.EncodeToString(hash.Sum(nil)) == r.Digest, nil
 }
 
+func (r uploadRequest) destination(ctx context.Context, dst target, expected string) (UploadResult, error) {
+	if r.Op == "cancel" {
+		return UploadResult{}, nil
+	}
+	current, err := dst.stat()
+	if err != nil && !errors.Is(err, unix.ENOENT) {
+		return UploadResult{}, err
+	}
+	// A reselected replacement may already have the new destination revision.
+	if r.Op == "status" && err == nil && regular(current) && current.Size == r.Size && current.Uid == uint32(os.Geteuid()) {
+		f, openErr := dst.open(unix.O_RDONLY, 0)
+		if openErr != nil {
+			return UploadResult{}, openErr
+		}
+		defer f.Close()
+		ok, verifyErr := r.matches(ctx, f)
+		if verifyErr != nil {
+			return UploadResult{}, verifyErr
+		}
+		after, statErr := dst.stat()
+		if statErr != nil || !same(current, after) {
+			return UploadResult{Failure: "conflict"}, nil
+		}
+		if ok {
+			if dst.parent.Sync() != nil {
+				return UploadResult{Failure: "uncertain"}, nil
+			}
+			return UploadResult{Offset: r.Size, Done: true}, nil
+		}
+	}
+	if err == nil && (!regular(current) || revision(current) != expected) || err != nil && expected != "" {
+		return UploadResult{Failure: "conflict"}, nil
+	}
+	return UploadResult{}, nil
+}
+
+// A crash before exchange leaves the verified bytes under their own revision.
+// A different revision belongs to a displaced file and must never be cancelled.
+func recoverHandoff(stage target) error {
+	names, err := stage.parent.Readdirnames(2)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if len(names) == 0 || len(names) == 1 && names[0] == stage.name {
+		return nil
+	}
+	if len(names) != 1 || !strings.HasPrefix(names[0], "publishing-") {
+		return unix.ESTALE
+	}
+	pending := target{stage.parent, names[0]}
+	info, err := pending.stat()
+	if err != nil || !regular(info) || names[0] != "publishing-"+revision(info) {
+		return unix.ESTALE
+	}
+	return pending.rename(stage, unix.RENAME_NOREPLACE)
+}
+
 // UploadRange accepts one JSON line followed by exactly one optional range.
 // Each invocation runs under the requesting user's current Linux credentials.
 func UploadRange(ctx context.Context, path, expected string, in io.Reader, length int64) (UploadResult, error) {
@@ -103,25 +159,9 @@ func UploadRange(ctx context.Context, path, expected string, in io.Reader, lengt
 	if err = unix.Faccessat(parent, ".", unix.W_OK|unix.X_OK, unix.AT_EACCESS); err != nil {
 		return result, err
 	}
-	if r.Op != "cancel" {
-		current, e := dst.stat()
-		if e != nil && !errors.Is(e, unix.ENOENT) {
-			return result, e
-		}
-		if e == nil && (!regular(current) || revision(current) != expected) || e != nil && expected != "" {
-			// A previous commit may have succeeded but lost its HTTP reply.
-			if r.Op == "status" && e == nil && regular(current) && current.Size == r.Size && current.Uid == uint32(os.Geteuid()) {
-				f, openErr := dst.open(unix.O_RDONLY, 0)
-				if openErr == nil {
-					defer f.Close()
-					ok, verifyErr := r.matches(ctx, f)
-					after, statErr := dst.stat()
-					if verifyErr == nil && ok && statErr == nil && same(current, after) {
-						return UploadResult{Offset: r.Size, Done: true}, nil
-					}
-				}
-			}
-			return UploadResult{Failure: "conflict"}, nil
+	if r.Op == "append" && r.Offset == 0 {
+		if check, e := r.destination(ctx, dst, expected); e != nil || check.Failure != "" {
+			return check, e
 		}
 	}
 	dir := target{dst.parent, r.folder(path, expected)}
@@ -132,7 +172,7 @@ func UploadRange(ctx context.Context, path, expected string, in io.Reader, lengt
 	}
 	holder, err := dir.open(unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if errors.Is(err, unix.ENOENT) && (r.Op == "status" || r.Op == "cancel") {
-		return result, nil
+		return r.destination(ctx, dst, expected)
 	}
 	if err != nil {
 		return result, err
@@ -150,9 +190,15 @@ func UploadRange(ctx context.Context, path, expected string, in io.Reader, lengt
 		return result, err
 	}
 	if live, e := dir.stat(); e != nil || live.Dev != h.Dev || live.Ino != h.Ino {
-		return result, unix.ESTALE
+		return UploadResult{Failure: "busy"}, nil
+	}
+	if check, e := r.destination(ctx, dst, expected); e != nil || check.Done || check.Failure != "" {
+		return check, e
 	}
 	stage := target{holder, "content"}
+	if err = recoverHandoff(stage); err != nil {
+		return result, err
+	}
 	cleanup := func() error {
 		if e := unix.Unlinkat(fd, stage.name, 0); e != nil && !errors.Is(e, unix.ENOENT) {
 			return e
@@ -244,37 +290,31 @@ func UploadRange(ctx context.Context, path, expected string, in io.Reader, lengt
 		return result, err
 	}
 	if expected != "" {
-		// Exchange can leave the previous destination in staging after a crash.
-		// Keep that recovery copy outside the resumable cancellation namespace.
-		holder, verified, stageErr := staging(dst)
-		if stageErr != nil {
-			return result, stageErr
-		}
-		defer holder.Close()
-		preserve := false
-		defer func() {
-			if !preserve {
-				_ = removeTree(context.Background(), target{dst.parent, filepath.Base(holder.Name())})
-			}
-		}()
-		if err = stage.rename(verified, unix.RENAME_NOREPLACE); err != nil {
+		pending := target{holder, "publishing-" + revision(s)}
+		if err = stage.rename(pending, unix.RENAME_NOREPLACE); err != nil {
 			return result, err
 		}
-		preserve, err = publish(verified, dst, expected)
-		if err != nil && !preserve {
-			if restoreErr := verified.rename(stage, unix.RENAME_NOREPLACE); restoreErr != nil {
-				preserve = true
-			}
+		stage = pending
+		if err = holder.Sync(); err != nil {
+			return result, err
 		}
-	} else {
-		_, err = publish(stage, dst, expected)
+	}
+	if err = ctx.Err(); err != nil {
+		return result, err
+	}
+	preserve, err := publish(stage, dst, expected)
+	if preserve {
+		return UploadResult{Failure: "uncertain"}, nil
 	}
 	if err != nil {
-		if errors.Is(err, unix.EEXIST) {
+		if errors.Is(err, unix.EEXIST) || errors.Is(err, errDestinationChanged) || errors.Is(err, errExchangeRolledBack) {
 			return UploadResult{Failure: "conflict"}, nil
 		}
 		return result, err
 	}
+	if cleanup() != nil {
+		return UploadResult{Failure: "uncertain"}, nil
+	}
 	result.Done = true
-	return result, cleanup()
+	return result, nil
 }

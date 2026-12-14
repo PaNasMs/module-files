@@ -198,6 +198,10 @@ function enqueue(q: QueryClient, kind: FileAction, items: FileItem[], destinatio
                 try { committed = await upload(files[index], destinationInfo.target, destinationInfo.revision, processedBytes); }
                 catch (error) {
                   if (cancelled || !(error as { conflict?: boolean }).conflict) throw error;
+                  if ((error as { unconfirmed?: boolean }).unconfirmed) {
+                    cancelUnknown = true;
+                    publish({ errors: [...task.errors, `${item.name}: ${(error as Error).message}`] });
+                  }
                   const entries = await listing();
                   if (!entries.some(entry => entry.path === destinationInfo!.target)) throw error;
                   destinationInfo = await resolveDestination({ ...item, name: destinationInfo.target.split('/').at(-1)! }, true);

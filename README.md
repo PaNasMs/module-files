@@ -106,7 +106,10 @@ before acknowledging the next offset. After a lost reply the browser requests
 
 `commit` verifies the size and SHA-256 digest before atomic publication. If the
 reply is lost, the NAS can confirm a matching published file owned by the user.
-`cancel` waits for the current range and discards the partial file. If publication
+The browser waits for the current request before sending `cancel` to discard the
+partial file. If a worker still holds the lock, the server replies with
+`failure: "busy"`. Callers must retry before treating cleanup as confirmed. The
+browser makes up to three retries. If publication
 already finished, the completed file stays in place. A disconnected browser can
 leave a private `.panasms-upload-*` directory until the user resumes or cancels
 that upload. These partial files consume space on the destination volume.

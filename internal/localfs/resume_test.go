@@ -249,3 +249,56 @@ func TestUploadResumeSimultaneousWrites(t *testing.T) {
 	}
 	content(t, path, "hello")
 }
+
+func TestResumeReplacementHandoff(t *testing.T) {
+	for _, step := range []string{"resume", "cancel", "displaced"} {
+		t.Run(step, func(t *testing.T) {
+			root := t.TempDir()
+			path := root + "/report"
+			put(t, path, "before")
+			expected, _ := Revision(path)
+			r := uploadIdentity("new data")
+			r.call(t, path, expected, "append", 0, "new data")
+			dir := root + "/" + r.folder(path, expected)
+			verified, _ := Revision(dir + "/content")
+			pending := dir + "/publishing-" + verified
+			if err := os.Rename(dir+"/content", pending); err != nil {
+				t.Fatal(err)
+			}
+			switch step {
+			case "resume":
+				if reply := r.call(t, path, expected, "status", 0, ""); reply.Offset != r.Size {
+					t.Fatal(reply)
+				}
+				if reply := r.call(t, path, expected, "commit", 0, ""); !reply.Done {
+					t.Fatal(reply)
+				}
+				current, _ := Revision(path)
+				if reply := r.call(t, path, current, "status", 0, ""); !reply.Done {
+					t.Fatal(reply)
+				}
+				content(t, path, "new data")
+			case "cancel":
+				r.call(t, path, expected, "cancel", 0, "")
+				if _, err := os.Stat(dir); !os.IsNotExist(err) {
+					t.Fatal("cancel leaked pending replacement")
+				}
+				content(t, path, "before")
+			case "displaced":
+				if err := unix.Renameat2(unix.AT_FDCWD, pending, unix.AT_FDCWD, path, unix.RENAME_EXCHANGE); err != nil {
+					t.Fatal(err)
+				}
+				if reply := r.call(t, path, expected, "status", 0, ""); !reply.Done {
+					t.Fatal(reply)
+				}
+				r.Op = "cancel"
+				header, _ := json.Marshal(r)
+				body := string(header) + "\n"
+				if _, err := UploadRange(t.Context(), path, expected, strings.NewReader(body), int64(len(body))); !errors.Is(err, unix.ESTALE) {
+					t.Fatal("displaced file exposed to cancel", err)
+				}
+				content(t, pending, "before")
+			}
+		})
+	}
+}

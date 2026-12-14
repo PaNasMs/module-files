@@ -30,13 +30,21 @@ export async function rangeUpload(
   // and identify the same bytes across reloads without persisting File objects.
   progress(0, tr("task.hashing"));
   const hash = sha256.create();
-  for (let offset = 0; offset < size; offset += rangeSize) {
-    if (signal.aborted) return false;
-    hash.update(
-      new Uint8Array(
-        await file.slice(offset, offset + rangeSize).arrayBuffer(),
-      ),
-    );
+  const unconfirmed = () =>
+    Object.assign(Error(tr("task.cancelUnknown")), { unconfirmed: true });
+  try {
+    for (let offset = 0; offset < size; offset += rangeSize) {
+      // Cancel must identify and remove an earlier partial, even on reselect.
+      if (signal.reason === "session") return false;
+      hash.update(
+        new Uint8Array(
+          await file.slice(offset, offset + rangeSize).arrayBuffer(),
+        ),
+      );
+    }
+  } catch (error) {
+    if (signal.aborted) throw unconfirmed();
+    throw error;
   }
   const digest = bytesToHex(hash.digest());
 
@@ -65,7 +73,8 @@ export async function rangeUpload(
           xhr.status >= 500 ||
           xhr.status === 0 ||
           reply?.failure === "busy" ||
-          reply?.failure === "offset"
+          reply?.failure === "offset" ||
+          reply?.failure === "uncertain"
         ) {
           reject(reconnect());
         } else if (reply?.failure === "conflict") {
@@ -98,6 +107,25 @@ export async function rangeUpload(
     });
   }
 
+  const pause = (attempt: number) =>
+    new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
+
+  async function discard(checkCommit: boolean): Promise<boolean> {
+    for (let attempt = 0; ; attempt++) {
+      if (signal.reason === "session") return false;
+      try {
+        if (checkCommit && (await request("status")).done) return true;
+        if (signal.reason === "session") return false;
+        await request("cancel");
+        return false;
+      } catch (error) {
+        if (!(error as { retry?: boolean }).retry || attempt >= 3)
+          throw unconfirmed();
+        await pause(attempt);
+      }
+    }
+  }
+
   let retries = 0;
   let loaded = 0;
   let pendingCommit = false;
@@ -108,6 +136,7 @@ export async function rangeUpload(
       const state = await request("status");
       if (state.done) return true;
       pendingCommit = false;
+      if (state.offset > loaded) retries = 0;
       loaded = state.offset;
       progress(loaded);
       while (loaded < size && !signal.aborted) {
@@ -124,26 +153,20 @@ export async function rangeUpload(
     } catch (error) {
       if (signal.reason === "session") return false;
       if ((error as { conflict?: boolean }).conflict) {
-        await request("cancel");
+        try {
+          await discard(false);
+        } catch {
+          throw Object.assign(unconfirmed(), { conflict: true });
+        }
         throw error;
       }
       if (signal.aborted) break;
       if (!(error as { retry?: boolean }).retry || retries >= 3) throw error;
       progress(loaded, tr("task.reconnecting"));
-      await new Promise((resolve) =>
-        setTimeout(resolve, 1000 * 2 ** retries++),
-      );
+      await pause(retries++);
     }
   }
   // Serialize cancellation behind the active range. Aborting its socket first
   // would allow an in-flight writer to recreate an already discarded partial.
-  if (signal.reason === "session") return false;
-  try {
-    if (pendingCommit && (await request("status")).done) return true;
-    if (signal.reason === "session") return false;
-    await request("cancel");
-    return false;
-  } catch {
-    throw Object.assign(Error(tr("task.cancelUnknown")), { unconfirmed: true });
-  }
+  return discard(pendingCommit);
 }

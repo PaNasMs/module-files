@@ -251,3 +251,83 @@ test("cancel during a lost commit response reconciles the completed file", async
   );
   assert.deepEqual(ops, ["status", "commit", "status"]);
 });
+
+test("cancel while hashing a reselected file retries the locked partial", async () => {
+  const controller = new AbortController();
+  let count = 0;
+  const { rangeUpload } = client(({ op }) => {
+    assert.equal(op, "cancel");
+    return ++count === 1 ? { failure: "busy" } : { offset: 0 };
+  });
+  assert.equal(
+    await rangeUpload(
+      new File(["example"], "file"),
+      "/data",
+      undefined,
+      controller.signal,
+      () => controller.abort(),
+    ),
+    false,
+  );
+  assert.equal(count, 2);
+});
+
+test("separate interrupted ranges reset the retry budget after progress", async () => {
+  let offset = 0;
+  const { rangeUpload, rangeSize } = client(({ op }) => {
+    if (op === "append") {
+      offset += rangeSize;
+      return null;
+    }
+    if (op === "commit") return { failure: "uncertain" };
+    return { offset, done: offset === 4 * rangeSize };
+  });
+  const file = new File([Buffer.alloc(4 * rangeSize)], "file");
+  assert.equal(
+    await rangeUpload(
+      file,
+      "/data",
+      undefined,
+      new AbortController().signal,
+      () => {},
+    ),
+    true,
+  );
+  assert.equal(offset, file.size);
+});
+
+test("a conflict remains actionable if cleanup cannot be confirmed", async () => {
+  const { rangeUpload } = client(({ op }) =>
+    op === "status" ? { failure: "conflict" } : null,
+  );
+  await assert.rejects(
+    rangeUpload(
+      new File(["test"], "file"),
+      "/data",
+      undefined,
+      new AbortController().signal,
+      () => {},
+    ),
+    (error) => error.conflict && error.unconfirmed,
+  );
+});
+
+test("uncertain publication checks status before reporting success", async () => {
+  const calls = [];
+  const { rangeUpload } = client(({ op }) => {
+    calls.push(op);
+    if (op === "commit") return { failure: "uncertain" };
+    return { offset: 4, done: calls.length === 3 };
+  });
+  assert.equal(
+    await rangeUpload(
+      new File(["test"], "file"),
+      "/data",
+      undefined,
+      new AbortController().signal,
+      () => {},
+    ),
+    true,
+  );
+  assert.deepEqual(calls, ["status", "commit", "status"]);
+});
