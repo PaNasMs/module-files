@@ -78,16 +78,42 @@ Cancelling stops uploads and skips remaining entries. The server cancels its
 current operation where it can; otherwise the current entry finishes first.
 Reloading or closing the tab interrupts browser uploads and drops the browser
 queue. A server job that was already submitted keeps running and stays visible in
-Tasks. The browser asks for confirmation before a reload. Resumable uploads and a
-persistent batch queue are not implemented.
+Tasks. The browser asks for confirmation before a reload. To resume an interrupted
+upload larger than 8 MiB to a NAS folder, select the same file and destination
+again. If prompted, repeat the same conflict choice. Smaller files, cloud URLs
+and archive members use a single request and start over on retry.
 
 The module keeps session-local batch snapshots in the host QueryClient under
 `['file-uploads']`. This in-memory contract must not be persisted or sent
 anywhere, and `File` objects stay inside the queue.
 
+## Resuming a local upload
+
+Files reads the source in 8 MiB slices to compute its SHA-256 digest. The NAS
+identifies the upload by Linux user, absolute destination, replacement revision,
+file size and digest. A different file with the same name and size starts a new
+upload. The browser does not persist the queue or retain a file handle after a
+restart.
+
+The browser sends a PUT to `/api/v1/files/content` with `target=upload-v1:<path>`
+and the optional `replace_revision`. The body starts with a newline-terminated
+JSON object containing `op`, `size`, `digest` and `offset`. Only `append` carries a
+payload, up to 8 MiB starting at the exact byte offset returned by the NAS.
+Each request runs with the current user's filesystem permissions. The server
+locks a private staging directory beside the destination and syncs each write
+before acknowledging the next offset. After a lost reply the browser requests
+`status` before sending more bytes. It retries up to three times per interruption.
+
+`commit` verifies the size and SHA-256 digest before atomic publication. If the
+reply is lost, the NAS can confirm a matching published file owned by the user.
+`cancel` waits for the current range and discards the partial file. If publication
+already finished, the completed file stays in place. A disconnected browser can
+leave a private `.panasms-upload-*` directory until the user resumes or cancels
+that upload. These partial files consume space on the destination volume.
+
 ## Transfer integrity
 
-- Uploads are read in 1 MiB chunks into a private staging directory next to the
+- Single-request local uploads are read in 1 MiB chunks into a private staging directory next to the
   destination. Only a complete, synced upload is published, and a competing
   upload cannot overwrite it.
 - Copies validate every source entry, including nested files, before they publish
@@ -97,11 +123,10 @@ anywhere, and `File` objects stay inside the queue.
 - Downloads check the open file's size and revision. The server holds back the
   last chunk until that check passes, so a file changed during the download fails
   the download instead of reporting success.
-- An interrupted request removes its staging directory. A process killed with
+- An interrupted single-request upload removes its staging directory. A process killed with
   `SIGKILL` can leave a private `.panasms-copy-*` directory on local storage, or a
   `.panasms-upload-*` or `.panasms-transfer-*` entry in a cloud account. It is
-  never a completed destination. A retry starts a new transfer; there is no
-  byte-range resume.
+  never a completed destination.
 - There is no live filesystem snapshot. Stop other writers before moving data
   that is being edited across filesystems.
 
@@ -210,7 +235,9 @@ To run checks separately:
 
 - `go test -tags pam ./...` runs the native file-operation tests.
 - `npm test` checks that `ru` and `uk` have the same translation keys as `en` and
-  runs the background-queue tests.
+  runs the background-queue tests. The range upload test starts a new Files
+  worker for each request and simulates a browser restart and lost replies. Run
+  it as an ordinary Linux user because Files refuses uploads as root.
 
 The tests cover competing uploads, cancellation, disconnects, process kill,
 source changes during a transfer, simulated full storage, bounded streaming,

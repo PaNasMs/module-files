@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/PaNasMs/module-files/internal/cloudfs"
+	"github.com/PaNasMs/module-files/internal/localfs"
 	"github.com/PaNasMs/module-sdk/auth"
 	"github.com/PaNasMs/module-sdk/external"
 	"github.com/PaNasMs/module-sdk/transfer"
@@ -76,7 +77,14 @@ func filesHandler(allowed map[string]bool) http.HandlerFunc {
 			}
 		}
 		target := r.URL.Query().Get("target")
-		if strings.HasPrefix(target, "archive-list:") {
+		if strings.HasPrefix(target, "upload-v1:") {
+			target = strings.TrimPrefix(target, "upload-v1:")
+			if mode != "upload" || !strings.HasPrefix(target, "/") || r.ContentLength < 1 || r.ContentLength > localfs.MaxRangeBody {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mode = "range"
+		} else if strings.HasPrefix(target, "archive-list:") {
 			target = strings.TrimPrefix(target, "archive-list:")
 			if mode != "download" || !cloudfs.IsArchive(target) || len(target) > 8192 {
 				w.WriteHeader(http.StatusBadRequest)
@@ -127,6 +135,18 @@ func filesHandler(allowed map[string]bool) http.HandlerFunc {
 		cmd := exec.CommandContext(ctx, "/usr/bin/nsenter", "--mount=/proc/1/ns/mnt", "--", executable, "content", mode, id.Username, target, strconv.FormatInt(r.ContentLength, 10), r.URL.Query().Get("replace_revision"))
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 		cmd.WaitDelay = 5 * time.Second
+		if mode == "range" {
+			cmd.Stdin = r.Body
+			raw, runErr := cmd.Output()
+			if runErr != nil || !json.Valid(raw) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = w.Write(raw)
+			return
+		}
 		if mode == "upload" || mode == "edit" || mode == "edit-image" {
 			if r.ContentLength < 0 {
 				w.WriteHeader(411)

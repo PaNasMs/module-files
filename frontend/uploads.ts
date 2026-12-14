@@ -2,6 +2,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { newID } from "@panasms/layout";
 import { managed, type Job } from "@panasms/operations";
 import { listFolder } from "./list-folder";
+import { rangeSize, rangeUpload } from "./range-upload";
 import { tr } from "./i18n";
 
 // The shell observes this session-local contract, independently of the Files route.
@@ -44,7 +45,7 @@ function enqueue(q: QueryClient, kind: FileAction, items: FileItem[], destinatio
   if (!items.length) return;
   q.setQueryDefaults(uploadKey, { gcTime: Infinity, staleTime: Infinity });
   const id = newID();
-  let cancelled = false, sessionAlive = true;
+  let cancelled = false, sessionAlive = true, cancelUnknown = false;
   const listingController = new AbortController();
   let xhr: XMLHttpRequest | undefined;
   let decide: ((choice: Decision) => void) | undefined;
@@ -52,7 +53,7 @@ function enqueue(q: QueryClient, kind: FileAction, items: FileItem[], destinatio
   const beforeUnload = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
   const cancel = () => {
     cancelled = true;
-    listingController.abort();
+    listingController.abort(sessionAlive ? "cancel" : "session");
     window.removeEventListener("beforeunload", beforeUnload);
     xhr?.abort();
     decide?.({ mode: "skip" });
@@ -162,14 +163,19 @@ function enqueue(q: QueryClient, kind: FileAction, items: FileItem[], destinatio
     return sessionAlive;
   }
   function upload(file: File, target: string, revision: string | undefined, processedBytes: number) {
-    return new Promise<void>((resolve, reject) => {
+    if (file.size > rangeSize && target.startsWith("/")) {
+      return rangeUpload(file, target, revision, listingController.signal, (loaded, stage) =>
+        publish({ loaded: processedBytes + loaded, stage: cancelled ? tr("task.stopping") : stage }),
+      );
+    }
+    return new Promise<boolean>((resolve, reject) => {
       xhr = new XMLHttpRequest();
       const query = new URLSearchParams({ target, ...(revision ? { replace_revision: revision } : {}) });
       xhr.open("PUT", "/api/v1/files/content?" + query);
       xhr.setRequestHeader("X-PaNasMs-Request", "1");
       xhr.upload.onprogress = e => { if (e.lengthComputable) publish({ loaded: processedBytes + Math.min(file.size, e.loaded) }); };
       xhr.onload = () => {
-        if (xhr?.status === 204) resolve();
+        if (xhr?.status === 204) resolve(true);
         else reject(Object.assign(Error(tr("check_permissions_and_ensure_the_file_name_is_not__5eb4d1e2")), { conflict: xhr?.status === 409 }));
       };
       xhr.onerror = () => reject(Error(tr("transfer_interrupted_74125ab8")));
@@ -188,26 +194,29 @@ function enqueue(q: QueryClient, kind: FileAction, items: FileItem[], destinatio
             let destinationInfo = await resolveDestination(item);
             if (destinationInfo && !cancelled) {
               if (kind === "upload") {
-                try { await upload(files[index], destinationInfo.target, destinationInfo.revision, processedBytes); }
+                let committed = false;
+                try { committed = await upload(files[index], destinationInfo.target, destinationInfo.revision, processedBytes); }
                 catch (error) {
                   if (cancelled || !(error as { conflict?: boolean }).conflict) throw error;
                   const entries = await listing();
                   if (!entries.some(entry => entry.path === destinationInfo!.target)) throw error;
                   destinationInfo = await resolveDestination({ ...item, name: destinationInfo.target.split('/').at(-1)! }, true);
-                  if (destinationInfo && !cancelled) await upload(files[index], destinationInfo.target, destinationInfo.revision, processedBytes);
+                  if (destinationInfo && !cancelled) committed = await upload(files[index], destinationInfo.target, destinationInfo.revision, processedBytes);
                 }
-                if (destinationInfo && !cancelled) publish({ completed: task.completed + 1 });
+                if (committed) publish({ completed: task.completed + 1 });
               } else if (await operation(item, destinationInfo.target, destinationInfo.revision, destinationInfo.mode ?? preference)) publish({ completed: task.completed + 1 });
             }
           } else if (await operation(item)) publish({ completed: task.completed + 1 });
         } catch (error) {
-          if (!cancelled) publish({ errors: [...task.errors, `${item.name}: ${(error as Error).message}`] });
+          if ((error as { unconfirmed?: boolean }).unconfirmed) cancelUnknown = true;
+          if (!cancelled || cancelUnknown) publish({ errors: [...task.errors, `${item.name}: ${(error as Error).message}`] });
         } finally { xhr = undefined; publish({ jobId: undefined, stage: undefined }); }
         processedBytes += files[index]?.size ?? 0;
         publish({ processed: task.processed + 1, ...(cancelled ? {} : { loaded: processedBytes }) });
         if (sessionAlive) void q.invalidateQueries({ queryKey: ["files"] });
       }
-      publish({ status: cancelled ? "cancelled" : task.errors.length ? "failed" : "succeeded", conflict: undefined, cancelling: false, cancel: () => {} });
+      const stopped = cancelled && task.completed < task.count && !cancelUnknown;
+      publish({ status: stopped ? "cancelled" : task.errors.length ? "failed" : "succeeded", conflict: undefined, cancelling: false, cancel: () => {} });
       if (sessionAlive && !cancelled) window.dispatchEvent(new CustomEvent("panasms:toast", { detail: tr(task.errors.length ? "task.failed" : "task.completed", { completed: task.completed, skipped: task.skipped, count: task.count }) }));
     } finally {
       files = [];

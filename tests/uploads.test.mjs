@@ -54,7 +54,7 @@ function setup(readFolder) {
     exports: module.exports,
     XMLHttpRequest: XHR, AbortController, URLSearchParams, TextEncoder, setTimeout, clearTimeout,
     require: (name) =>
-      name === "./list-folder" ? { listFolder: readFolder ?? ((path) => managed("files", undefined, path)) } : name === "@panasms/layout"
+      name === "./range-upload" ? { rangeSize: 8 << 20 } : name === "./list-folder" ? { listFolder: readFolder ?? ((path) => managed("files", undefined, path)) } : name === "@panasms/layout"
         ? { newID: () => `upload-${++sequence}` }
         : name === "@panasms/operations" ? { managed } : { tr: (key) => key },
     window: {
